@@ -146,10 +146,10 @@
   // Evaluated per vertex (Gouraud) like the original Voodoo2 path; the fragment shader uses it per pixel when uVertexLit < 0.5.
   const LIGHT_GLSL = `
 uniform float uAttScale; uniform vec3 uAmbient; uniform float uDirGain; uniform float uMatAmb; uniform float uTwoSided; uniform float uVertexLit;
-uniform int uNL; uniform vec4 uLT[12]; uniform vec3 uLC[12]; uniform vec4 uLS[12]; uniform vec4 uLA[12]; uniform vec3 uLAm[12]; uniform float uLB[12];
+uniform int uNL; uniform vec4 uLT[20]; uniform vec3 uLC[20]; uniform vec4 uLS[20]; uniform vec4 uLA[20]; uniform vec3 uLAm[20]; uniform float uLB[20];
 vec3 lighting(vec3 W, vec3 N) {
   vec3 lt = uAmbient;
-  for (int i = 0; i < 12; i++) {
+  for (int i = 0; i < 20; i++) {
     if (i >= uNL) break;
     float ty = uLT[i].w; vec3 L; float k = 1.0;
     if (ty < 1.5) { L = normalize(-uLT[i].xyz); }
@@ -512,6 +512,7 @@ void main(){
         const w = typeof f.whichChoice === 'number' ? f.whichChoice : -1;
         const ch = arr(f.choice);
         if (w >= 0 && w < ch.length) visit(ch[w], M, lights, d + 1);
+        else if (n._bld) keepLights(n, M, d);
         return;
       }
       case 'Shape': emitShape(n, M, lights); return;
@@ -523,6 +524,35 @@ void main(){
         }
       }
     }
+  }
+
+  // A streamed-out building interior/exterior is not drawn, but its lights keep shining: they spill onto walls and pavement
+  // outside (the station's front is lit by a spotlight filed under its interior), so dropping them made the street change
+  // brightness as you approached. Buildings don't move, so the lights are collected once and reused.
+  function keepLights(sw, M, d) {
+    if (!sw._kept) {
+      const g0 = frameGlobal.length, d0 = frameDirs.length;
+      for (const c of arr(sw.fields.choice)) scanLights(c, M, d + 1);
+      sw._kept = { g: frameGlobal.slice(g0), d: frameDirs.slice(d0) };
+      return;
+    }
+    for (const l of sw._kept.g) frameGlobal.push(l);
+    for (const l of sw._kept.d) frameDirs.push(l);
+  }
+  function scanLights(n, M, d) { // the lights-only half of visit()
+    if (!n || d >= MAXD - 1) return;
+    const f = n.fields;
+    let kids = null, m = M;
+    if (n.type === 'Transform' || n.type === 'ColliderTransform') {
+      m = mpool[d];
+      M4.mul(m, M, localMatrix(n, n._lm || (n._lm = new Float32Array(16))));
+      kids = arr(f.children);
+    } else if (n.type === 'Group' || n.type === 'Anchor' || n.type === 'Collision' || n.type === 'Billboard') kids = arr(f.children);
+    else if (n.type === 'Switch') { const c = arr(f.choice)[f.whichChoice]; if (c) scanLights(c, M, d + 1); return; }
+    else if (world.protos[n.type]) { const inst = getInst(n); if (inst) kids = inst.nodes; }
+    if (!kids) return;
+    lightsOf(kids, m, []);
+    for (const c of kids) scanLights(c, m, d + 1);
   }
 
   function evalProximity(n, M) {
@@ -625,9 +655,9 @@ void main(){
   }
 
   // ------------------------------------------------------------------ rendering
-  // Per draw: the shape's scoped directional lights (innermost first, max 4) + the nearest in-range point/spot lights (up to 8 total).
+  // Per draw: the shape's scoped directional lights (innermost first, max 4) + the nearest in-range point/spot lights (up to 16).
   const selArr = [], lastSel = [], candL = [], candD = [];
-  const uLT = new Float32Array(48), uLC = new Float32Array(36), uLS = new Float32Array(48), uLA = new Float32Array(48), uLAm = new Float32Array(36), uLB = new Float32Array(12);
+  const uLT = new Float32Array(80), uLC = new Float32Array(60), uLS = new Float32Array(80), uLA = new Float32Array(80), uLAm = new Float32Array(60), uLB = new Float32Array(20);
   let lastLightGen = -1;
   function selectLights(it) {
     selArr.length = 0;
@@ -639,11 +669,15 @@ void main(){
       const l = frameGlobal[i];
       const d = Math.hypot(l.p[0] - it.cx, l.p[1] - it.cy, l.p[2] - it.cz);
       if (d - it.r > l.radius) continue;
+      if (l.type === 3 && d > it.r && (l.d[0] || l.d[1] || l.d[2])) { // spot cone misses the whole bounding sphere: don't waste a slot
+        const cs = ((it.cx - l.p[0]) * l.d[0] + (it.cy - l.p[1]) * l.d[1] + (it.cz - l.p[2]) * l.d[2]) / d;
+        if (Math.acos(Math.max(-1, Math.min(1, cs))) - Math.asin(it.r / d) > l.cut) continue;
+      }
       let k = candD.length; candL.push(l); candD.push(d);
       while (k > 0 && candD[k - 1] > d) { candD[k] = candD[k - 1]; candL[k] = candL[k - 1]; k--; }
       candD[k] = d; candL[k] = l;
     }
-    for (let i = 0; i < candL.length && selArr.length < 12; i++) selArr.push(candL[i]); // up to 4 directional + 8 point/spot
+    for (let i = 0; i < candL.length && selArr.length < 20; i++) selArr.push(candL[i]); // up to 4 directional + 16 point/spot
     let same = lastLightGen === curFrame && selArr.length === lastSel.length;
     if (same) for (let i = 0; i < selArr.length; i++) if (selArr[i] !== lastSel[i]) { same = false; break; }
     if (same) return;
@@ -674,6 +708,8 @@ void main(){
     nm[0] = m[5] * m[10] - m[6] * m[9]; nm[1] = m[6] * m[8] - m[4] * m[10]; nm[2] = m[4] * m[9] - m[5] * m[8];
     nm[3] = m[9] * m[2] - m[10] * m[1]; nm[4] = m[10] * m[0] - m[8] * m[2]; nm[5] = m[8] * m[1] - m[9] * m[0];
     nm[6] = m[1] * m[6] - m[2] * m[5]; nm[7] = m[2] * m[4] - m[0] * m[6]; nm[8] = m[0] * m[5] - m[1] * m[4];
+    // cofactor = det * inverse-transpose: mirrored (negative-scale) shapes need the sign back or their normals point inward
+    if (it.det < 0) for (let i = 0; i < 9; i++) nm[i] = -nm[i];
     gl.uniformMatrix3fv(U.uNM, false, nm);
     const tex = mesh.tex;
     if (tex !== lastTex) {
@@ -889,7 +925,7 @@ void main(){
   }
   function setInst(i, name, val) {
     const nd = mgr.inst[i]; const inst = nd && nd._inst; if (!inst) return;
-    for (const b of inst.bindings) if (b.pf === name) b.node.fields[b.field] = val;
+    for (const b of inst.bindings) if (b.pf === name) { b.node.fields[b.field] = val; if (b.node.type === 'Switch') b.node._bld = true; }
   }
   const sa = (k) => !!(mgr.sens[k] && mgr.sens[k]._active);
   // [sensor, state, location with both interior and exterior loaded]

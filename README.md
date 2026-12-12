@@ -46,6 +46,11 @@ Switches are generated from one table in `main.js`, so menu and keys always agre
   into the lobby) as you walked up to them. Other buildings still stream out as before; from inside each of the six interiors the picture is unchanged.
 - **Interiors stay loaded while their door is open.** The original unloaded an interior when you left its proximity zone even if the door was still
   open and showing the inside. The manager now holds the building loaded until that entrance's door cycle (about 7.5 s) has finished.
+- **Building lights stay on while the building is streamed out.** Some lights filed under an interior light the outside (the station's front
+  spotlight), so the facade and pavement changed brightness as you approached. Their lights are now kept even when the geometry is not drawn.
+  Each object takes up to 16 point/spot lights (was 8), and spotlights whose cone misses it are skipped.
+- **Mirrored shapes are lit from the correct side.** Their normals pointed inward, so lamps in front of a mirrored wall did not light it
+  (the station front was nearly black instead of the yellow seen on the Voodoo2).
 
 ## Rebuilding the data files
 `build-pack.ps1` regenerates `web/data/*.js` from `extracted/` (PowerShell 5.1, nothing to install).
