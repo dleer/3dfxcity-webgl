@@ -1,5 +1,8 @@
 # 3Dfx City (Voodoo Downtown, 1998) – browser port
 
+
+https://3dfxcity-webgl.exoplanet.workers.dev/
+
 Open `web\index.html` in any modern browser (double-click it). No install, no server, no plug-in.
 Needs WebGL2 (Chrome, Edge, Firefox, Safari all have it).
 
