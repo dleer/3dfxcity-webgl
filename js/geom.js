@@ -70,6 +70,11 @@
     const nIdx = f.normalIndex ? arr(f.normalIndex) : null;
     const nPerVertex = f.normalPerVertex !== false;
 
+    const colNode = f.color;
+    const CL = colNode && colNode.fields ? arr(colNode.fields.color) : null; // per-face or per-vertex colours
+    const cIdx = f.colorIndex && arr(f.colorIndex).length ? arr(f.colorIndex) : null;
+    const cPerVertex = f.colorPerVertex !== false;
+
     // split into faces: arrays of corner positions inside ci
     const faces = [];
     let start = 0;
@@ -110,6 +115,7 @@
     let tris = 0;
     for (const fc of faces) tris += fc[1] - 2;
     const pos = new Float32Array(tris * 9), nrm = new Float32Array(tris * 9), uv = new Float32Array(tris * 6);
+    const col = CL ? new Float32Array(tris * 9) : null;
     let o = 0, ou = 0;
     const bmin = [1e30, 1e30, 1e30], bmax = [-1e30, -1e30, -1e30];
 
@@ -145,6 +151,11 @@
           } else { nx = fnx; ny = fny; nz = fnz; }
           if (!ccw && !NR) { nx = -nx; ny = -ny; nz = -nz; }
           nrm[o] = nx; nrm[o + 1] = ny; nrm[o + 2] = nz;
+          if (col) {
+            let k = cPerVertex ? (cIdx ? cIdx[s + corner] : ci[s + corner]) : (cIdx ? cIdx[fi] : fi);
+            if (CL[k * 3] === undefined) k = 0;
+            col[o] = CL[k * 3]; col[o + 1] = CL[k * 3 + 1]; col[o + 2] = CL[k * 3 + 2];
+          }
           o += 3;
           if (TC) {
             const ti = tci ? tci[s + corner] : ci[s + corner];
@@ -154,7 +165,7 @@
         }
       }
     }
-    return { pos: pos.subarray(0, o), nrm: nrm.subarray(0, o), uv: uv.subarray(0, ou), count: o / 3, bmin, bmax, solid: f.solid !== false };
+    return { pos: pos.subarray(0, o), nrm: nrm.subarray(0, o), uv: uv.subarray(0, ou), col: col && col.subarray(0, o), count: o / 3, bmin, bmax, solid: f.solid !== false };
   }
 
   G.Geom = { buildIFS };

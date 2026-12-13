@@ -145,9 +145,12 @@
   // VRML97 lighting: ambient (light.ambientIntensity * material.ambientIntensity) + diffuse, per scoped light.
   // Evaluated per vertex (Gouraud) like the original Voodoo2 path; the fragment shader uses it per pixel when uVertexLit < 0.5.
   const LIGHT_GLSL = `
-uniform float uAttScale; uniform vec3 uAmbient; uniform float uDirGain; uniform float uMatAmb; uniform float uTwoSided; uniform float uVertexLit;
+uniform float uAttScale; uniform vec3 uCam; uniform vec3 uSpecColor; uniform float uShine; uniform vec3 uAmbient; uniform float uDirGain; uniform float uMatAmb; uniform float uVertexLit;
 uniform int uNL; uniform vec4 uLT[20]; uniform vec3 uLC[20]; uniform vec4 uLS[20]; uniform vec4 uLA[20]; uniform vec3 uLAm[20]; uniform float uLB[20];
+vec3 gSpec = vec3(0.0); // specular sum of the last lighting() call: modern per-pixel mode only, not multiplied by the texture
 vec3 lighting(vec3 W, vec3 N) {
+  gSpec = vec3(0.0);
+  bool shiny = uVertexLit <= 0.5 && dot(uSpecColor, uSpecColor) > 0.0;
   vec3 lt = uAmbient;
   for (int i = 0; i < 20; i++) {
     if (i >= uNL) break;
@@ -158,34 +161,41 @@ vec3 lighting(vec3 W, vec3 N) {
       if (uLA[i].w > 0.0 && dist > uLA[i].w) continue;
       float dd = dist * uAttScale; // distance scale of the VRML attenuation polynomial (1 = per spec; the capture needs ~0.35, see README)
       k = 1.0 / max(uLA[i].x + uLA[i].y * dd + uLA[i].z * dd * dd, 1.0);
+      // per pixel a light would end in a visible circle at its radius, so the modern look fades the last quarter out
+      if (uVertexLit <= 0.5 && uLA[i].w > 0.0) k *= 1.0 - smoothstep(0.75 * uLA[i].w, uLA[i].w, dist);
       if (ty > 2.5) {
-        float cs = dot(-L, normalize(uLS[i].xyz));
-        if (cs < uLS[i].w) continue;
-        k *= clamp((cs - uLS[i].w) / max(uLB[i] - uLS[i].w, 1e-4), 0.0, 1.0);
+        // VRML97: full strength inside beamWidth (uLB), then linear in the ANGLE out to cutOffAngle (uLS.w)
+        float ang = acos(clamp(dot(-L, normalize(uLS[i].xyz)), -1.0, 1.0));
+        if (ang > uLS[i].w) continue;
+        k *= clamp((uLS[i].w - ang) / max(uLS[i].w - uLB[i], 1e-4), 0.0, 1.0);
       }
     }
-    float nl = dot(N, L); nl = uTwoSided > 0.5 ? abs(nl) : max(nl, 0.0);
+    float nl = max(dot(N, L), 0.0);
     lt += uLAm[i] * uMatAmb * k + uLC[i] * nl * k * uDirGain;
+    if (shiny && nl > 0.0) gSpec += uLC[i] * uSpecColor * pow(max(dot(N, normalize(L + normalize(uCam - W))), 0.0), max(uShine * 128.0, 1.0)) * k * uDirGain;
   }
   return lt;
 }`;
   const VS = `#version 300 es
-layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec2 aUV;
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec2 aUV; layout(location=3) in vec3 aColor;
 uniform mat4 uVP; uniform mat4 uM; uniform mat3 uNM; uniform mat3 uTT;
 ${LIGHT_GLSL}
-out vec3 vW; out vec3 vN; out vec2 vUV; out vec3 vLt;
-void main(){ vec4 w=uM*vec4(aPos,1.0); vW=w.xyz; vN=uNM*aNrm; vUV=(uTT*vec3(aUV,1.0)).xy;
-  vLt = uVertexLit > 0.5 ? lighting(vW, normalize(vN)) : vec3(0.0);
-  gl_Position=uVP*w; }`;
+out vec3 vW; out vec3 vN; out vec2 vUV; out vec3 vLt; out float vLtW; out vec3 vColor;
+void main(){ vec4 w=uM*vec4(aPos,1.0); vW=w.xyz; vN=uNM*aNrm; vColor=aColor; vUV=(uTT*vec3(aUV,1.0)).xy;
+  gl_Position=uVP*w;
+  // The card interpolated vertex colours linearly in screen space (only texture coordinates were perspective-correct);
+  // multiplying by w here and dividing per fragment reproduces that. Vertex colours were clamped to 1 like any 8-bit colour.
+  vLtW = gl_Position.w;
+  vLt = uVertexLit > 0.5 ? min(lighting(vW, normalize(vN)), vec3(1.0)) * vLtW : vec3(0.0); }`;
   const FS = `#version 300 es
 precision highp float; precision highp int;
 in vec3 vW; in vec3 vN; in vec2 vUV;
 uniform sampler2D uTex; uniform bool uHasTex;
 uniform vec3 uDiffuse; uniform vec3 uEmissive; uniform float uTransp; uniform float uCutoff;
-uniform vec3 uCam; uniform vec3 uFogColor; uniform float uFogRange;
+uniform vec3 uFogColor; uniform float uFogRange; uniform bool uHasColor;
 uniform float uLitMix; uniform float uExposure; uniform float uUnlit; uniform float uDither;
 uniform vec3 uFwd; uniform float uDepthFog; uniform sampler2D uDst; uniform float uBlendDst;
-in vec3 vLt;
+in vec3 vLt; in float vLtW; in vec3 vColor;
 const float BAYER[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
 ${LIGHT_GLSL}
 out vec4 oc;
@@ -193,10 +203,11 @@ void main(){
   vec4 t = uHasTex ? texture(uTex, vUV) : vec4(1.0);
   float a = t.a * (1.0 - uTransp);
   if (a < uCutoff) discard;
-  vec3 base = uHasTex ? t.rgb : uDiffuse;
+  vec3 base = uHasTex ? t.rgb : (uHasColor ? vColor : uDiffuse);
   vec3 N = normalize(vN); if (!gl_FrontFacing) N = -N;
-  vec3 lt = uVertexLit > 0.5 ? vLt : lighting(vW, N);
-  vec3 col = clamp(base * mix(vec3(1.0), lt * uExposure, uLitMix * (1.0 - uUnlit)), 0.0, 1.0) + uEmissive;
+  vec3 lt = uVertexLit > 0.5 ? vLt / vLtW : min(lighting(vW, N), vec3(1.0));
+  float lm = uLitMix * (1.0 - uUnlit);
+  vec3 col = clamp(base * mix(vec3(1.0), lt * uExposure, lm) + gSpec * lm, 0.0, 1.0) + uEmissive; // gSpec stays 0 in vertex-lit mode
   // Voodoo fog is a function of depth (W) along the view axis, not of radial distance
   float dist = uDepthFog > 0.5 ? max(dot(vW - uCam, uFwd), 0.0) : length(vW - uCam);
   float f = clamp((uFogRange - dist) / uFogRange, 0.0, 1.0);
@@ -228,7 +239,7 @@ void main(){
   gl.useProgram(prog);
   const U = {};
   ['uVP', 'uM', 'uNM', 'uTT', 'uTex', 'uHasTex', 'uDiffuse', 'uEmissive', 'uTransp', 'uCutoff', 'uCam', 'uFogColor', 'uFogRange',
-    'uAmbient', 'uLitMix', 'uDirGain', 'uMatAmb', 'uExposure', 'uUnlit', 'uDither', 'uFwd', 'uDepthFog', 'uDst', 'uBlendDst', 'uAttScale', 'uTwoSided', 'uVertexLit', 'uNL', 'uLT', 'uLC', 'uLS', 'uLA', 'uLAm', 'uLB'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+    'uAmbient', 'uLitMix', 'uDirGain', 'uMatAmb', 'uExposure', 'uUnlit', 'uDither', 'uFwd', 'uDepthFog', 'uDst', 'uBlendDst', 'uAttScale', 'uSpecColor', 'uShine', 'uHasColor', 'uVertexLit', 'uNL', 'uLT', 'uLC', 'uLS', 'uLA', 'uLAm', 'uLB'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
   const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
 
   // ------------------------------------------------------------------ textures
@@ -258,12 +269,28 @@ void main(){
     }
     return (node._pal = { rgb, lut });
   }
-  function uploadTex(source, repeatS, repeatT) {
+  // Textures are handled as raw RGBA arrays, never through a 2D canvas: a canvas stores premultiplied pixels, which turns the colour
+  // under transparent texels black and gave glows and beams a dark fringe.
+  function readPixels(img) {
+    const t = gl.createTexture(), fb = gl.createFramebuffer(), d = new Uint8Array(img.width * img.height * 4);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.readPixels(0, 0, img.width, img.height, gl.RGBA, gl.UNSIGNED_BYTE, d);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fb); gl.deleteTexture(t);
+    return { width: img.width, height: img.height, data: d };
+  }
+  function uploadTex(levels, repeatS, repeatT, anisotropic) { // one level: the GPU builds the mipmaps; several: used as given
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    gl.generateMipmap(gl.TEXTURE_2D);
+    levels.forEach((l, i) => gl.texImage2D(gl.TEXTURE_2D, i, gl.RGBA, l.width, l.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, l.data));
+    if (levels.length === 1) gl.generateMipmap(gl.TEXTURE_2D);
+    if (anisotropic && aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, repeatS === false ? gl.CLAMP_TO_EDGE : gl.REPEAT);
@@ -273,12 +300,10 @@ void main(){
 
   // Voodoo2 texture memory formats: opaque -> RGB565; cut-out -> ARGB1555 (binary alpha) or ARGB4444 (smooth alpha). 8-bit palettes stay as palettes.
   function quant16(src, hasAlpha, partialAlpha) {
-    const c = document.createElement('canvas'); c.width = src.width; c.height = src.height;
-    const cx = c.getContext('2d', { willReadFrequently: true }); cx.drawImage(src, 0, 0);
-    const id = cx.getImageData(0, 0, c.width, c.height), d = id.data;
+    const d = src.data.slice();
     // 4x4 ordered dither while converting 24-bit -> 16-bit (texus-style conversion); plain rounding bands badly on smooth gradients.
     const B = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-    const W = c.width;
+    const W = src.width;
     const q = (v, n, t) => Math.min(n, Math.max(0, Math.floor(v * n / 255 + t))) * 255 / n;
     for (let i = 0, px = 0; i < d.length; i += 4, px++) {
       const t = (B[(((px / W) | 0) & 3) * 4 + ((px % W) & 3)] + 0.5) / 16;
@@ -286,21 +311,50 @@ void main(){
       else if (partialAlpha) { d[i] = q(d[i], 15, t); d[i + 1] = q(d[i + 1], 15, t); d[i + 2] = q(d[i + 2], 15, t); d[i + 3] = q(d[i + 3], 15, t); }
       else { d[i] = q(d[i], 31, t); d[i + 1] = q(d[i + 1], 31, t); d[i + 2] = q(d[i + 2], 31, t); d[i + 3] = d[i + 3] > 127 ? 255 : 0; }
     }
-    cx.putImageData(id, 0, 0);
-    return c;
+    return { width: src.width, height: src.height, data: d };
+  }
+  // The card needed power-of-two textures no larger than 256 (nine here are not power-of-two).
+  const cardSize = (n) => { let p = 1; while (p < n && p < 256) p *= 2; return p; };
+  function resample(src, w, h) { // bilinear
+    if (src.width === w && src.height === h) return src;
+    const d = new Uint8Array(w * h * 4), s = src.data, sw = src.width, sh = src.height;
+    for (let y = 0; y < h; y++) {
+      const fy = Math.max(0, (y + 0.5) * sh / h - 0.5), y0 = fy | 0, y1 = Math.min(sh - 1, y0 + 1), ty = fy - y0;
+      for (let x = 0; x < w; x++) {
+        const fx = Math.max(0, (x + 0.5) * sw / w - 0.5), x0 = fx | 0, x1 = Math.min(sw - 1, x0 + 1), tx = fx - x0;
+        for (let c = 0; c < 4; c++) {
+          const a = s[(y0 * sw + x0) * 4 + c], b = s[(y0 * sw + x1) * 4 + c], e = s[(y1 * sw + x0) * 4 + c], f = s[(y1 * sw + x1) * 4 + c];
+          d[(y * w + x) * 4 + c] = Math.round((a + (b - a) * tx) * (1 - ty) + (e + (f - e) * tx) * ty);
+        }
+      }
+    }
+    return { width: w, height: h, data: d };
+  }
+  function mipChain(src) { // full-precision levels down to 1x1 (as TexUS built them, before reducing each to the card's format)
+    let l = resample(src, cardSize(src.width), cardSize(src.height));
+    const out = [l];
+    while (l.width > 1 || l.height > 1) { l = resample(l, Math.max(1, l.width >> 1), Math.max(1, l.height >> 1)); out.push(l); }
+    return out;
+  }
+  function palettize(src, pal) { // snap every pixel to the nearest colour of the texture's 256-colour palette
+    const d = src.data.slice();
+    for (let i = 0; i < d.length; i += 4) {
+      const k = pal.lut[((d[i] >> 3) << 10) | ((d[i + 1] >> 3) << 5) | (d[i + 2] >> 3)] * 3;
+      d[i] = pal.rgb[k]; d[i + 1] = pal.rgb[k + 1]; d[i + 2] = pal.rgb[k + 2];
+    }
+    return { width: src.width, height: src.height, data: d };
   }
   function texVariant(tex) { // GL texture for the current palette / 16-bit options (built lazily)
-    const usePal = opts.palette && tex.cPal;
-    const k = (usePal ? 1 : 0) + (opts.tex16 ? 2 : 0);
+    // Palettized textures were P8 / AP88 on the card: 8-bit indices into a 24-bit palette, not 16-bit texels, so they skip RGB565/ARGB4444.
+    const k = opts.palette && tex.pal ? 1 : (opts.tex16 ? 2 : 0); // 0 = the original true-colour texture (the only one filtered anisotropically)
     let v = tex.vars[k];
     if (!v) {
-      // Palettized textures were P8 / AP88 on the card: 8-bit indices into a 24-bit palette, not 16-bit texels, so they skip RGB565/ARGB4444.
-      const src = usePal ? tex.cPal : tex.c;
-      v = tex.vars[k] = uploadTex(opts.tex16 && !usePal ? quant16(src, tex.hasAlpha, tex.partialAlpha) : src, tex.rs, tex.rt);
+      if (k === 0) v = uploadTex([tex.c], tex.rs, tex.rt, true);
+      else v = uploadTex(mipChain(tex.c).map(l => k === 1 ? palettize(l, tex.pal) : quant16(l, tex.hasAlpha, tex.partialAlpha)), tex.rs, tex.rt);
+      tex.vars[k] = v;
     }
     return v;
   }
-
   function getTexture(urls, repeatS, repeatT, palNode) {
     let key = null;
     for (const u of arr(urls)) {
@@ -310,34 +364,20 @@ void main(){
     if (!key) return null;
     const ck = key + (repeatS === false ? 'S' : '') + (repeatT === false ? 'T' : '') + '|' + (palNode && palNode.def || '');
     if (texCache.has(ck)) return texCache.get(ck);
-    // vars: GL texture variants keyed by (palette?1:0)+(16-bit?2:0); c / cPal: the source canvases they are built from
-    const tex = { vars: [null, null, null, null], c: null, cPal: null, rs: repeatS, rt: repeatT, ready: false, hasAlpha: false, partialAlpha: false, name: key };
+    // vars: GL texture variants (0 true colour, 1 palettized, 2 16-bit); c: the pixel array they are built from
+    const tex = { vars: [null, null, null], c: null, pal: null, rs: repeatS, rt: repeatT, ready: false, hasAlpha: false, partialAlpha: false, name: key };
     texCache.set(ck, tex);
     const img = new Image();
     img.onload = () => {
-      const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
-      const cx = c.getContext('2d', { willReadFrequently: true }); cx.drawImage(img, 0, 0);
+      const c = readPixels(img);
       if (/\.(png|gif)$/.test(key)) {
-        const d = cx.getImageData(0, 0, c.width, c.height).data;
-        for (let i = 3; i < d.length; i += 4) {
-          if (d[i] < 250) { tex.hasAlpha = true; if (d[i] > 5) { tex.partialAlpha = true; break; } }
+        for (let i = 3; i < c.data.length; i += 4) {
+          if (c.data[i] < 250) { tex.hasAlpha = true; if (c.data[i] > 5) { tex.partialAlpha = true; break; } }
         }
       }
       tex.c = c;
-      tex.vars[0] = uploadTex(c, repeatS, repeatT);
-      const pal = getPalette(palNode);
-      if (pal) { // snap every pixel to the nearest colour of the texture's 256-colour palette
-        const c2 = document.createElement('canvas'); c2.width = c.width; c2.height = c.height;
-        const cx2 = c2.getContext('2d', { willReadFrequently: true }); cx2.drawImage(c, 0, 0);
-        const id = cx2.getImageData(0, 0, c.width, c.height), d = id.data;
-        for (let i = 0; i < d.length; i += 4) {
-          const k = pal.lut[((d[i] >> 3) << 10) | ((d[i + 1] >> 3) << 5) | (d[i + 2] >> 3)] * 3;
-          d[i] = pal.rgb[k]; d[i + 1] = pal.rgb[k + 1]; d[i + 2] = pal.rgb[k + 2];
-        }
-        cx2.putImageData(id, 0, 0);
-        tex.cPal = c2;
-        tex.vars[1] = uploadTex(c2, repeatS, repeatT);
-      }
+      tex.pal = getPalette(palNode);
+      lastTex = undefined; // uploading moved the texture binding
       tex.ready = true;
     };
     img.src = window.PACK_TEX[key];
@@ -368,6 +408,10 @@ void main(){
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+    if (g.col) {
+      const cb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, g.col, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 0, 0);
+    }
     gl.bindVertexArray(null);
     // appearance
     const ap = shape.fields.appearance; const af = ap && ap.fields ? ap.fields : {};
@@ -382,7 +426,8 @@ void main(){
     const d = mat.diffuseColor || [0.8, 0.8, 0.8];
     const e = mat.emissiveColor || [0, 0, 0];
     const mesh = {
-      vao, count: g.count, tex, solid: g.solid, geom: g,
+      vao, count: g.count, tex, solid: g.solid, geom: g, hasColor: !!g.col,
+      spec: mat.specularColor || [0, 0, 0], shine: typeof mat.shininess === 'number' ? mat.shininess : 0.2,
       unlit: !!(tex && /^(search|lampglow|lampspot)\./.test(tex.name)), // light shafts / glow sprites are full-bright in the original
       // glow sprites / light shafts keep the texture's own colour: adding the material's emissive (1,1,1) turned the pale-yellow halo white
       diffuse: d, emissive: (tex && /^(search|lampglow|lampspot)\./.test(tex.name)) ? [0, 0, 0] : e, ambI: typeof mat.ambientIntensity === 'number' ? mat.ambientIntensity : 0.2, transp: typeof mat.transparency === 'number' ? mat.transparency : 0,
@@ -399,15 +444,16 @@ void main(){
   // ------------------------------------------------------------------ camera / state
   const cam = { x: -10, y: 1.83, z: -32, yaw: Math.PI, pitch: 0 };
   const avatar = { radius: 0.25, eye: 1.65, step: 0.8 };
-  const DEFAULTS = { collide: true, lit: 1, fog: true, help: true, dprCap: 2, palette: true, vertexLit: true, retro: false, dither: false, tex16: false, filter22: false, depthFog: false };
+  const DEFAULTS = { collide: true, lit: 1, fog: true, help: true, dprCap: 2, scaleSet: false, palette: false, vertexLit: false, retro: false, dither: false, tex16: false, filter22: false, depthFog: false };
   const opts = Object.assign({}, DEFAULTS);
   // Options that together make up the "Voodoo2 mode" master switch
   const AUTH = ['vertexLit', 'palette', 'tex16', 'retro', 'dither', 'filter22', 'depthFog'];
-  const tune = { ambient: 0.0, dirGain: 1.0, exposure: 1.0, lightAmb: 0, farGain: 0.1, attScale: 0.35, glowGain: 0.85, oneSided: 1 }; // lighting calibration (adjustable at runtime via __dbg.tune)
+  const tune = { ambient: 0.0, dirGain: 1.0, exposure: 1.0, lightAmb: 0, farGain: 0.1, attScale: 0.35, glowGain: 0.85 }; // lighting calibration (adjustable at runtime via __dbg.tune)
   const view = { tan: Math.tan(0.785398 / 2), aspect: 1 }; // updated each frame, used for tap picking
   const VP = new Float32Array(16), PM = new Float32Array(16), VM = new Float32Array(16);
   let FAR = 63;
   const planes = new Float32Array(24);
+  const camFwd = [0, 0, -1];
 
   function extractPlanes(m) {
     const r = (i) => [m[i], m[4 + i], m[8 + i], m[12 + i]];
@@ -440,6 +486,8 @@ void main(){
       if (t !== 'DirectionalLight' && t !== 'PointLight' && t !== 'SpotLight') continue;
       const f = c.fields;
       if (f.on === false) continue;
+      // a few station spotlights have direction 0 0 0: undefined in the shader (they contributed nothing), so leave them out
+      if (t === 'SpotLight' && f.direction && !f.direction[0] && !f.direction[1] && !f.direction[2]) continue;
       const col = f.color || [1, 1, 1], inten = typeof f.intensity === 'number' ? f.intensity : 1;
       const ambI = typeof f.ambientIntensity === 'number' ? f.ambientIntensity : 0;
       const cut = typeof f.cutOffAngle === 'number' ? f.cutOffAngle : 0.785398;
@@ -578,7 +626,7 @@ void main(){
     const r = mesh.r * sc;
     const dx = cx - cam.x, dy = cy - cam.y, dz = cz - cam.z;
     const dist = Math.hypot(dx, dy, dz);
-    if (dist - r > FAR) return;
+    if ((opts.depthFog ? dx * camFwd[0] + dy * camFwd[1] + dz * camFwd[2] : dist) - r > FAR) return;
     for (let i = 0; i < 6; i++) {
       if (planes[i * 4] * cx + planes[i * 4 + 1] * cy + planes[i * 4 + 2] * cz + planes[i * 4 + 3] < -r) return;
     }
@@ -684,11 +732,11 @@ void main(){
     lastSel.length = 0;
     for (let i = 0; i < selArr.length; i++) {
       const l = selArr[i]; lastSel.push(l);
-      uLAm[i * 3] = l.am[0] * tune.lightAmb; uLAm[i * 3 + 1] = l.am[1] * tune.lightAmb; uLAm[i * 3 + 2] = l.am[2] * tune.lightAmb; uLB[i] = Math.cos(l.beam);
+      uLAm[i * 3] = l.am[0] * tune.lightAmb; uLAm[i * 3 + 1] = l.am[1] * tune.lightAmb; uLAm[i * 3 + 2] = l.am[2] * tune.lightAmb; uLB[i] = l.beam;
       const v = l.type === 1 ? l.d : l.p;
       uLT[i * 4] = v[0]; uLT[i * 4 + 1] = v[1]; uLT[i * 4 + 2] = v[2]; uLT[i * 4 + 3] = l.type;
       uLC[i * 3] = l.c[0]; uLC[i * 3 + 1] = l.c[1]; uLC[i * 3 + 2] = l.c[2];
-      uLS[i * 4] = l.d[0]; uLS[i * 4 + 1] = l.d[1]; uLS[i * 4 + 2] = l.d[2]; uLS[i * 4 + 3] = Math.cos(l.cut);
+      uLS[i * 4] = l.d[0]; uLS[i * 4 + 1] = l.d[1]; uLS[i * 4 + 2] = l.d[2]; uLS[i * 4 + 3] = l.cut;
       uLA[i * 4] = l.att[0]; uLA[i * 4 + 1] = l.att[1]; uLA[i * 4 + 2] = l.att[2]; uLA[i * 4 + 3] = l.radius;
     }
     lastLightGen = curFrame;
@@ -718,22 +766,25 @@ void main(){
       gl.uniform1i(U.uHasTex, tex && tex.ready ? 1 : 0);
     }
     gl.uniform3fv(U.uDiffuse, mesh.diffuse); gl.uniform3fv(U.uEmissive, mesh.emissive);
-    gl.uniform1f(U.uTransp, mesh.glow ? 1 - tune.glowGain : mesh.transp); gl.uniform1f(U.uMatAmb, mesh.ambI); gl.uniform1f(U.uTwoSided, (mesh.solid || tune.oneSided) ? 0 : 1); gl.uniform1f(U.uUnlit, mesh.unlit ? 1 : 0);
+    gl.uniform1f(U.uTransp, mesh.glow ? 1 - tune.glowGain : mesh.transp); gl.uniform1f(U.uMatAmb, mesh.ambI); gl.uniform1f(U.uUnlit, mesh.unlit ? 1 : 0);
+    gl.uniform3fv(U.uSpecColor, mesh.spec); gl.uniform1f(U.uShine, mesh.shine); gl.uniform1i(U.uHasColor, mesh.hasColor ? 1 : 0);
     const cull = mesh.solid ? 1 : 0;
     if (cull !== lastCull) { lastCull = cull; if (cull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE); }
     const fr = it.det < 0 ? gl.CW : gl.CCW;
     if (fr !== lastFront) { lastFront = fr; gl.frontFace(fr); }
     if (mesh.vao !== lastVao) { lastVao = mesh.vao; gl.bindVertexArray(mesh.vao); }
     if (mesh.tt && mesh.tt.fields) {
-      const tf = mesh.tt.fields, s = tf.scale || [1, 1], t = tf.translation || [0, 0];
-      gl.uniformMatrix3fv(U.uTT, false, [s[0], 0, 0, 0, s[1], 0, t[0], t[1], 1]);
+      // VRML97: uv' = -C + S * R * (C + T + uv); column-major 3x3
+      const tf = mesh.tt.fields, s = tf.scale || [1, 1], t = tf.translation || [0, 0], c = tf.center || [0, 0], r = tf.rotation || 0;
+      const a = s[0] * Math.cos(r), b = s[1] * Math.sin(r), cc = -s[0] * Math.sin(r), d = s[1] * Math.cos(r), px = c[0] + t[0], py = c[1] + t[1];
+      gl.uniformMatrix3fv(U.uTT, false, [a, b, 0, cc, d, 0, a * px + cc * py - c[0], b * px + d * py - c[1], 1]);
       ttState = 1;
     } else if (ttState !== 0) { gl.uniformMatrix3fv(U.uTT, false, ident3); ttState = 0; }
     gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
   }
 
   // Offscreen render target (no MSAA, like the card) + the Voodoo2 "22-bit" output filter: the dithered 16-bit image is
-  // averaged over a 2x2 box on the way to the screen, which smooths the dither pattern into extra apparent colour depth.
+  // averaged over four neighbouring pixels in a row on the way to the screen, which smooths the dither pattern into extra apparent colour depth.
   const post = (() => {
     const vs = `#version 300 es
 void main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
@@ -797,6 +848,21 @@ void main(){
   }
 
   const fogCol = [0.1, 0.1, 0.1];
+  // Screen rectangle [x, y, w, h] covering an item's bounding sphere; the whole screen if it reaches behind the eye, null if off screen.
+  function screenRect(it, w, h) {
+    let x0 = 1, y0 = 1, x1 = -1, y1 = -1;
+    for (let i = 0; i < 8; i++) {
+      const x = it.cx + (i & 1 ? it.r : -it.r), y = it.cy + (i & 2 ? it.r : -it.r), z = it.cz + (i & 4 ? it.r : -it.r);
+      const q = VP[3] * x + VP[7] * y + VP[11] * z + VP[15];
+      if (q <= 0.08) return [0, 0, w, h];
+      const nx = (VP[0] * x + VP[4] * y + VP[8] * z + VP[12]) / q, ny = (VP[1] * x + VP[5] * y + VP[9] * z + VP[13]) / q;
+      x0 = Math.min(x0, nx); x1 = Math.max(x1, nx); y0 = Math.min(y0, ny); y1 = Math.max(y1, ny);
+    }
+    const px0 = Math.max(0, Math.floor((x0 + 1) / 2 * w) - 1), px1 = Math.min(w, Math.ceil((x1 + 1) / 2 * w) + 1);
+    const py0 = Math.max(0, Math.floor((y0 + 1) / 2 * h) - 1), py1 = Math.min(h, Math.ceil((y1 + 1) / 2 * h) + 1);
+    return px1 > px0 && py1 > py0 ? [px0, py0, px1 - px0, py1 - py0] : null;
+  }
+
   function render() {
     const w = canvas.width, h = canvas.height;
     const offscreen = opts.retro || opts.filter22 || opts.dither; // 800x600 mode also renders without MSAA, like the original card
@@ -822,6 +888,7 @@ void main(){
     M4.perspective(PM, fovy, aspect, 0.08, FAR + 20);
     M4.ident(VM);
     M4.rotate(VM, 1, 0, 0, -cam.pitch); M4.rotate(VM, 0, 1, 0, -cam.yaw); M4.translate(VM, -cam.x, -cam.y, -cam.z);
+    camFwd[0] = -VM[2]; camFwd[1] = -VM[6]; camFwd[2] = -VM[10]; // view-matrix row 2, column-major
     M4.mul(VP, PM, VM);
     extractPlanes(VP);
 
@@ -843,7 +910,7 @@ void main(){
     gl.uniform1f(U.uVertexLit, opts.vertexLit ? 1 : 0);
     gl.uniform1f(U.uDither, opts.dither ? 1 : 0);
     gl.uniform1f(U.uDepthFog, opts.depthFog ? 1 : 0);
-    gl.uniform3f(U.uFwd, -VM[2], -VM[6], -VM[10]); // camera forward in world space (view-matrix row 2, column-major)
+    gl.uniform3f(U.uFwd, camFwd[0], camFwd[1], camFwd[2]);
     gl.uniform1i(U.uTex, 0); gl.uniform1i(U.uDst, 1); gl.uniform1f(U.uBlendDst, 0);
     gl.activeTexture(gl.TEXTURE0);
     lastLights = null; lastTex = undefined; lastVao = null; lastCull = -1; lastFront = 0; ttState = -1;
@@ -863,7 +930,8 @@ void main(){
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, post.snap); gl.uniform1i(U.uDst, 1);
       for (const it of bl) {
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, post.snap);
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+        const rc = screenRect(it, w, h); if (!rc) continue;
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, rc[0], rc[1], rc[0], rc[1], rc[2], rc[3]);
         gl.activeTexture(gl.TEXTURE0);
         drawItem(it);
       }
@@ -1172,8 +1240,8 @@ void main(){
   const keys = {};
   let locked = false, dragging = false, touchMode = false, resizeForce = false;
   // ---- options: one table drives the on-screen Options menu (touch + mouse) and the keyboard shortcuts
-  const STORE_KEY = '3dfxcity.options.v1';
-  const PERSIST = ['collide', 'lit', 'fog', 'dprCap', 'palette', 'vertexLit', 'retro', 'dither', 'tex16', 'filter22', 'depthFog'];
+  const STORE_KEY = '3dfxcity.options.v2';
+  const PERSIST = ['collide', 'lit', 'fog', 'dprCap', 'scaleSet', 'palette', 'vertexLit', 'retro', 'dither', 'tex16', 'filter22', 'depthFog'];
   function saveOpts() { try { const o = {}; PERSIST.forEach(k => o[k] = opts[k]); localStorage.setItem(STORE_KEY, JSON.stringify(o)); } catch (_) { } }
   (function loadOpts() {
     try {
@@ -1182,6 +1250,7 @@ void main(){
     } catch (_) { }
   })();
   const v2on = () => AUTH.every(k => opts[k]);
+  const scaleCap = () => (touchMode && !opts.scaleSet) ? Math.min(opts.dprCap, 1.5) : opts.dprCap; // touch devices start lower
   const hasFull = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
   const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
   // type 'sw' = on/off switch, 'val' = cycles through values, 'btn' = one-shot action
@@ -1193,7 +1262,7 @@ void main(){
     { id: 'vertexLit', type: 'sw', label: 'Per-vertex lighting', desc: 'Gouraud shading, as the card did it', key: 'V', msg: () => 'Per-vertex lighting ' + (opts.vertexLit ? 'ON' : 'OFF (per-pixel)') },
     { id: 'palette', type: 'sw', label: '256-colour palettes', desc: 'The 8-bit palettes the textures shipped with', key: 'P', msg: () => '256-colour palettes ' + (opts.palette ? 'ON' : 'OFF (true colour)') },
     { id: 'tex16', type: 'sw', label: '16-bit textures', desc: 'RGB565 / ARGB4444 texture memory', key: 'T', msg: () => '16-bit textures ' + (opts.tex16 ? 'ON' : 'OFF') },
-    { id: 'retro', type: 'sw', label: '800×600, 4:3, no AA', desc: 'Typical Voodoo2 resolution, VGA aspect', key: 'R', post() { resizeForce = true; }, msg: () => opts.retro ? 'Voodoo2 800×600 (4:3)' : 'Native resolution' },
+    { id: 'retro', type: 'sw', label: '800×600, 4:3, no AA', desc: 'Typical Voodoo2 resolution, VGA aspect (the next two also drop AA)', key: 'R', post() { resizeForce = true; }, msg: () => opts.retro ? 'Voodoo2 800×600 (4:3)' : 'Native resolution' },
     { id: 'dither', type: 'sw', label: '16-bit dithered output', desc: 'RGB565 framebuffer, 4×4 ordered dither', key: 'B', msg: () => opts.dither ? '16-bit dithered output' : '24-bit output' },
     { id: 'filter22', type: 'sw', label: 'Video-out filter (4×1)', desc: "Voodoo2's horizontal RAMDAC filter; blurs the dither", key: 'X', msg: () => 'Video-out filter ' + (opts.filter22 ? 'ON' : 'OFF') },
     { id: 'depthFog', type: 'sw', label: 'Depth-based fog', desc: 'Fog by depth (W), not radial distance', key: 'Z', msg: () => 'Depth-based fog ' + (opts.depthFog ? 'ON' : 'OFF') },
@@ -1202,12 +1271,12 @@ void main(){
     { id: 'lit', type: 'sw', label: 'Lighting', desc: 'Off = full-bright', key: 'L', get: () => !!opts.lit, set() { opts.lit = opts.lit ? 0 : 1; }, msg: () => 'Lighting ' + (opts.lit ? 'ON' : 'OFF (full-bright)') },
     { id: 'fog', type: 'sw', label: 'Fog', key: 'G', msg: () => 'Fog ' + (opts.fog ? 'ON' : 'OFF') },
     { sec: 'Display' },
-    { id: 'quality', type: 'val', label: 'Render scale', desc: 'Lower it if the frame rate is poor', get: () => opts.dprCap + '×',
-      set() { opts.dprCap = opts.dprCap >= 2 ? 1 : (opts.dprCap >= 1.5 ? 2 : 1.5); resizeForce = true; }, msg: () => 'Render scale ' + opts.dprCap + '×' },
+    { id: 'quality', type: 'val', label: 'Render scale', desc: 'Lower it if the frame rate is poor', get: () => scaleCap() + '×',
+      set() { const c = scaleCap(); opts.dprCap = c >= 2 ? 1 : (c >= 1.5 ? 2 : 1.5); opts.scaleSet = true; resizeForce = true; }, msg: () => 'Render scale ' + opts.dprCap + '×' },
     { id: 'full', type: 'sw', label: 'Fullscreen', key: 'F', hidden: !hasFull, get: isFull,
-      set() { const el = document.documentElement; if (isFull()) (document.exitFullscreen || document.webkitExitFullscreen).call(document); else el.requestFullscreen ? el.requestFullscreen() : el.webkitRequestFullscreen(); }, noToast: true },
+      set() { const el = document.documentElement; if (!hasFull) return; if (isFull()) (document.exitFullscreen || document.webkitExitFullscreen).call(document); else el.requestFullscreen ? el.requestFullscreen() : el.webkitRequestFullscreen(); }, noToast: true },
     { id: 'help', type: 'sw', label: 'Keyboard help', key: 'H', desktopOnly: true, set() { opts.help = !opts.help; applyHelp(); }, noToast: true },
-    { id: 'reset', type: 'btn', label: 'Reset all options', set() { PERSIST.forEach(k => { if (k !== 'dprCap') opts[k] = DEFAULTS[k]; }); resizeForce = true; }, msg: () => 'Options reset' }
+    { id: 'reset', type: 'btn', label: 'Reset all options', set() { PERSIST.forEach(k => { if (k !== 'dprCap' && k !== 'scaleSet') opts[k] = DEFAULTS[k]; }); resizeForce = true; }, msg: () => 'Options reset' }
   ];
   const act = {};
   for (const o of OPT_TABLE) {
@@ -1222,14 +1291,14 @@ void main(){
   }
   const KEYMAP = {}; for (const o of OPT_TABLE) if (o.key) KEYMAP['Key' + o.key] = o.id;
   function applyHelp() { $('help').style.display = opts.help && !touchMode ? 'block' : 'none'; }
-  document.addEventListener('fullscreenchange', () => refreshMenu());
+  ['fullscreenchange', 'webkitfullscreenchange'].forEach(n => document.addEventListener(n, () => refreshMenu()));
   window.addEventListener('keydown', (e) => {
     keys[e.code] = true;
     if (e.repeat) { if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault(); return; }
     if (KEYMAP[e.code] && !e.ctrlKey && !e.metaKey && !e.altKey) act[KEYMAP[e.code]]();
     else if (e.code === 'KeyM') toggleMenu();
     else if (e.code === 'Escape') closeMenu();
-    else if (e.code === 'Enter') pickTouch();
+    else if (e.code === 'Enter' && e.target.tagName !== 'BUTTON') pickTouch();
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -1274,7 +1343,7 @@ void main(){
     }
   }
   canvas.addEventListener('click', (e) => {
-    if (e.pointerType === 'touch' || touchMode) return; // touch input is handled by the pointer handlers below
+    if (e.pointerType === 'touch') return; // touch input is handled by the pointer handlers below
     if (menuOpen) { closeMenu(); return; }
     if (!locked && canvas.requestPointerLock) canvas.requestPointerLock(); else pickTouch();
   });
@@ -1295,7 +1364,7 @@ void main(){
     touchMode = true;
     document.body.classList.add('touch');
     applyHelp(); setLockHint();
-    opts.dprCap = Math.min(opts.dprCap, 1.5); resizeForce = true;
+    resizeForce = true;
     hud('Left thumb: move · Drag right side: look · Tap: use doors', 4000);
   }
   // touch-only devices get the touch UI immediately; hybrids get it on first touch
@@ -1386,14 +1455,32 @@ void main(){
   function openMenu() { menuOpen = true; menu.classList.add('open'); refreshMenu(); if (document.exitPointerLock) document.exitPointerLock(); setLockHint(); }
   function closeMenu() { menuOpen = false; menu.classList.remove('open'); setLockHint(); }
   function toggleMenu() { menuOpen ? closeMenu() : openMenu(); }
-  $('menuBtn').addEventListener('click', toggleMenu);
+  $('menuBtn').addEventListener('click', (e) => { if (e.detail) $('menuBtn').blur(); toggleMenu(); });
   menu.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
+    if (e.detail) b.blur(); // pointer clicks don't keep focus, so a later Enter means "use", not "press this again"
     if (b.dataset.id && act[b.dataset.id]) act[b.dataset.id]();
   });
   // the menu scrolls on its own; keep its touches away from the game's look/joystick handlers
   menu.addEventListener('pointerdown', (e) => e.stopPropagation());
   $('menuBtn').addEventListener('pointerdown', (e) => e.stopPropagation());
+  // Fullscreen: the whole page goes fullscreen so the overlays stay usable. Hidden where the browser can't (e.g. iPhone Safari).
+  (function fullscreenButton() {
+    const btn = $('fsBtn'), root = document.documentElement;
+    const enter = root.requestFullscreen || root.webkitRequestFullscreen, exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (!enter || !exit || document.fullscreenEnabled === false) return;
+    const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+    const sync = () => { btn.classList.toggle('on', isFull()); btn.title = isFull() ? 'Exit fullscreen' : 'Fullscreen'; btn.setAttribute('aria-label', btn.title); resizeForce = true; };
+    btn.style.display = 'block';
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', () => {
+      const r = isFull() ? exit.call(document) : enter.call(root);
+      if (r && r.catch) r.catch(() => hud('Fullscreen was blocked by the browser'));
+      btn.blur(); // so Enter/Space keep meaning "use" in the game
+    });
+    document.addEventListener('fullscreenchange', sync); document.addEventListener('webkitfullscreenchange', sync);
+    sync();
+  })();
   refreshMenu();
 
   let hudTimer = 0;
@@ -1449,7 +1536,7 @@ void main(){
   // ------------------------------------------------------------------ main loop
   let last = 0, fpsAcc = 0, fpsN = 0, fpsT = 0, frames = 0;
   function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, opts.dprCap);
+    const dpr = Math.min(window.devicePixelRatio || 1, scaleCap());
     let w = Math.floor(window.innerWidth * dpr), h = Math.floor(window.innerHeight * dpr);
     if (opts.retro) { w = 800; h = 600; } // typical Voodoo2 mode, 800x600 (4:3), upscaled by the browser and letterboxed via CSS
     canvas.classList.toggle('retro', !!opts.retro);

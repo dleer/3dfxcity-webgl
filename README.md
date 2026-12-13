@@ -1,8 +1,5 @@
 # 3Dfx City (Voodoo Downtown, 1998) – browser port
 
-
-https://3dfxcity-webgl.exoplanet.workers.dev/
-
 Open `web\index.html` in any modern browser (double-click it). No install, no server, no plug-in.
 Needs WebGL2 (Chrome, Edge, Firefox, Safari all have it).
 
@@ -20,6 +17,12 @@ re-implementation of the *runtime*, using the original assets and logic unchange
 | ProximitySensor / TimeSensor / Interpolator routes | automatic doors and animations |
 | TouchSensor | click or press Enter at the crosshair |
 
+## Two looks
+- **Modern (default):** native resolution with anti-aliasing, per-pixel lighting, the original true-colour textures with anisotropic filtering,
+  lit faces on both sides of two-sided walls, specular highlights, and lamp light that fades out smoothly.
+- **Voodoo2 mode** (☰ → Voodoo2 mode, or key **K**): approximates how the 1998 demo looked on a 3dfx card. Colours differ noticeably: the shipped
+  256-colour palettes turn, for example, the station's bright yellow siding tan, as in the Voodoo2 capture.
+
 ## Controls
 **Keyboard + mouse:** click view to capture mouse · WASD/arrows · Shift run · Click/Enter use doors ·
 **M** (or the ☰ button) opens the Options menu · H hides the help. Every option in the menu also has a shortcut key (shown on its row).
@@ -29,6 +32,7 @@ re-implementation of the *runtime*, using the original assets and logic unchange
 - Anywhere else: drag to look around.
 - Quick tap on a door/counter: use it.
 - ☰ button (top right): the Options menu (see below). Tapping the game view closes it.
+- Fullscreen button: next to ☰, outside the menu (also key **F**). It is hidden where the browser has no fullscreen API.
 - Tip: iPhone Safari has no fullscreen API; use Share → Add to Home Screen for a full-screen launch.
 
 ## Options menu (☰ / M) – works with touch, mouse and keyboard
@@ -37,9 +41,9 @@ Switches are generated from one table in `main.js`, so menu and keys always agre
   per-vertex lighting (V) · 256-colour palettes (P) · 16-bit textures RGB565/ARGB1555/ARGB4444 (T; palettized textures stay 8-bit, as P8/AP88 on the card) ·
   800x600 4:3 without anti-aliasing (R) · 16-bit dithered output with a 4x4 ordered dither (B) ·
   video-out filter, the Voodoo2's 4x1 horizontal RAMDAC filter (X; the 2x2 "22-bit" filter is a Voodoo3 feature) · depth-based fog (Z).
-  By default only per-vertex lighting and palettes are on (they affect the colours, not the sharpness).
+  All of these are **off by default**.
 - **World**: collision / fly (C; fly with Q/E on keyboard, look + walk on touch) · lighting (L) · fog (G).
-- **Display**: render scale (lower = faster on older phones) · fullscreen (F) · keyboard help (H) · reset all options.
+- **Display**: render scale (a cap on device pixel ratio; lower = faster on older phones; touch devices start at 1.5×) · fullscreen (F) · keyboard help (H) · reset all options.
 
 ## Behaviour fixes over the original scene script
 - **Building exteriors are always solid.** The streaming zones that switch a building's interior on/off reach past its outer walls, and the
@@ -55,21 +59,37 @@ Switches are generated from one table in `main.js`, so menu and keys always agre
 - **Mirrored shapes are lit from the correct side.** Their normals pointed inward, so lamps in front of a mirrored wall did not light it
   (the station front was nearly black instead of the yellow seen on the Voodoo2).
 
+## Rendering fixes from a code review
+- Textures are no longer passed through a 2D canvas, which stores premultiplied pixels and turned the colour under transparent texels black
+  (dark fringes on glows and beams).
+- `TextureTransform` `center` and `rotation` are honoured (they were ignored: the tree trunks and some station and theater textures were not turned).
+- Lit colour is clamped to 1 before multiplying the texture, so overlapping lamps cannot brighten a texture beyond itself.
+- Voodoo2 per-vertex lighting is interpolated linearly in screen space, as the card did.
+- Modern per-pixel lighting fades each lamp over the last quarter of its radius (no hard circles) and adds material `specularColor` highlights.
+- Spotlights fall off linearly in angle, as VRML97 specifies. Three station spotlights with a zero direction are skipped.
+- Per-face `Color` nodes are honoured (the cash register).
+- Voodoo2 textures are resized to powers of two, and their mipmaps are filtered from the 24-bit source before each level is reduced.
+- With depth-based fog, objects are culled by depth too, so they no longer pop out near the screen edges.
+- 16-bit dithered output copies only the screen area each blended object covers, not the whole frame.
+- Input: a mouse still works on a touchscreen laptop after touching; Enter no longer also presses the last clicked menu button.
+
 ## Rebuilding the data files
 `build-pack.ps1` regenerates `web/data/*.js` from `extracted/` (PowerShell 5.1, nothing to install).
 `extracted/` is the unpacked content of `3dfxcity.exe`.
 
 ## Rendering accuracy (calibrated against a Voodoo2 VGA capture)
+The measurements below were taken with per-vertex lighting and palettes on, and before the review fixes above; they have not all been re-sampled.
+
 The look was tuned against a 960x720 capture of the original running on a 3dfx Voodoo2 (analog VGA -> video -> YouTube
 compression, so softness, slight colour noise and macroblocking in the capture are not properties of the game).
 What was matched, and how it was verified (pixel sampling of capture vs. this viewer at matching spots):
 - **VRML97 lighting model**: no global ambient; scoped `DirectionalLight`s plus *global* `PointLight`/`SpotLight`s
   (per spec only directional lights are scoped to their group). Near sidewalks measure ~(86,85,78) here vs ~(95,94,82) in the capture,
   including the warm tint from the park-lamp PointLights. Black level and fog colour (26,26,26) match the capture exactly.
-- **Directional lights also act outside their group (at 25 %)**. A second pass over the capture's plaza view showed the buildings
+- **Directional lights also act outside their group** (first tried at 25 %, now 10 %). A second pass over the capture's plaza view showed the buildings
   clearly lit (visible window frames, brick, a pinkish-white statue pedestal) while strict VRML scoping left them nearly black. Letting every
   directional light also reach everything at `tune.farGain = 0.25` brings them in line: building wall 28 here vs 30 in the capture,
-  statue pedestal ~99 vs 92, with the lamp-lit ground unchanged. Up to 4 directional + 8 point/spot lights are used per object.
+  statue pedestal ~99 vs 92, with the lamp-lit ground unchanged. Up to 4 directional + 16 point/spot lights are used per object.
 - **Second pass against matched frames (statue plaza, camera pose recovered from the three lamp globes' positions and sizes).** Changes it produced:
   - *Field of view:* `fieldOfView` 0.785 behaves as the **horizontal** angle on a 4:3 view (0.603 rad vertical); treating it as vertical made lamps/statue too small.
   - *Light falloff:* the VRML attenuation polynomial with distances scaled by 0.35 (`tune.attScale`). Per spec, the park lamps (attenuation 1 0.5 0) left grass/pavement at
@@ -78,9 +98,10 @@ What was matched, and how it was verified (pixel sampling of capture vs. this vi
   - *Directional lights acting everywhere:* `farGain` 0.25 -> 0.1 (the stronger point lights make up the difference).
   - *Lamp glows:* the sprite's emissive (1,1,1) was being added on top of the texture, turning the pale-yellow halo white; glows/light shafts now keep the texture colour,
     and the halo alpha is scaled to 0.85 (`tune.glowGain`) to match the capture's halo.
-  - *One-sided lighting* (like fixed-function hardware lighting) for all meshes: trees come out darker (green 72 -> 44; capture ~18).
-- **Per-vertex (Gouraud) lighting** like the Voodoo2 path: reproduces the soft diagonal light/shadow gradients across large polygons (key **V** toggles per-pixel).
-- **256-colour texture palettes** (`NfTexturePalette`) applied to textures (key **P** toggles): grass is pure green as in the capture.
+  - *One-sided lighting* (like fixed-function hardware lighting) in Voodoo2 per-vertex mode: trees come out darker (green 72 -> 44; capture ~18).
+    Modern per-pixel mode lights both sides.
+- **Per-vertex (Gouraud) lighting** like the Voodoo2 path (Voodoo2 mode, or key **V**): reproduces the soft diagonal light/shadow gradients across large polygons.
+- **256-colour texture palettes** (`NfTexturePalette`) applied to textures (Voodoo2 mode, or key **P**): grass is pure green as in the capture.
 - Search-light beams and lamp glows are full-bright sprites; the sweeping beams animate.
 - Optional hardware look (all in the Options menu, or via the Voodoo2 mode master switch): 800x600 locked to 4:3 and rendered
   without anti-aliasing, 16-bit textures (ordered-dithered conversion; an assumption, since it is unknown whether Torch dithered), RGB565 output
@@ -93,14 +114,21 @@ What was matched, and how it was verified (pixel sampling of capture vs. this vi
 ## Known gaps
 - Still different in the plaza comparison: the capture's lamp posts are almost black (ours dark green), its trees are darker/flatter, its brick band behind the statue is
   lighter, and its textures are slightly crisper. Interiors were only compared by overall brightness (poses could not be matched), not pixel by pixel.
-- The capture is lossy video, so its smoothing, blocking and crushed shadows are not "authentic" and are deliberately not imitated. Only properties of
+- **Not modelled in Voodoo2 mode** (the card's exact behaviour, or what Torch chose, is not known well enough): filtering/LOD choices (ours is always
+  trilinear), the gamma table, the 16-bit Z-buffer, and any edge threshold in the video-out filter (ours blurs real edges too and shifts the picture
+  half a pixel).
+- **Modern mode inherits the capture calibration:** the 0.35 falloff scale, directional lights reaching outside their group and the softened glows are
+  not strict VRML97.
+- Only the first few directional lights in the world act outside their group (four directional slots per object). Letting all of them do so would
+  brighten everything and need recalibrating.
+- Transparent objects are sorted per object only, so overlapping parts within one mesh (foliage) can draw in the wrong order.- The capture is lossy video, so its smoothing, blocking and crushed shadows are not "authentic" and are deliberately not imitated. Only properties of
   the game's own rendering (levels, fog, lighting, palettes, glow colour) were matched.
 - The capture and this viewer could not be compared pixel-for-pixel: the plaza pose was recovered from three lamp globes (position and size), which leaves
   field of view, eye height and distance partly interchangeable, so comparisons are per surface (lawn, pavement, wall, sky) rather than per pixel.
 - Torch's exact lighting maths are closed-source; calibration was done visually and by sampling, not by reverse-engineering `NfPlayer.dll`.
 - The 1998 web links on `Anchor` nodes are not followed.
 - Original sound/DirectInput/Glide paths are not reproduced (the world has no audio).
-- Not tested: a real phone or tablet, a real `file://` double-click, browsers other than the one in the development preview, other GPUs.
+- Not tested: that the fullscreen button enters fullscreen in a real browser (the development preview does not allow it), a real phone or tablet, a real `file://` double-click, browsers other than the one in the development preview, other GPUs.
 
 ## Notes on the original format and engine
 - **Package:** `3dfxcity.exe` is a PKWARE self-extracting ZIP (1997; ~110 KB stub + ~2.3 MB archive). `3dfxcity torchonly.zip` holds the Torch plug-in installer.
@@ -122,12 +150,12 @@ What was matched, and how it was verified (pixel sampling of capture vs. this vi
 ## Voodoo2 hardware notes (what is modelled and how sure we are)
 | Feature | Voodoo2 behaviour | Status here |
 |---|---|---|
-| Vertex lighting | Torch lit per vertex on the CPU; the card Gouraud-interpolated | modelled (certain) |
+| Vertex lighting | Torch lit per vertex on the CPU; the card Gouraud-interpolated | modelled, including screen-space interpolation |
 | Framebuffer | 16-bit RGB565, 4x4 (or 2x2) ordered dither on write | modelled: dithered buffer clear, and blended draws read the 565 pixel, blend in 8-bit, dither, write |
 | Post filter | **4x1 horizontal** filter in the RAMDAC; the 2x2 "22-bit" filter came with Voodoo3 | modelled as a 4-tap horizontal box (exact taps are an approximation; forum sources disagree on details) |
 | Dither subtraction | separate feature, reduces dither build-up on blend reads | not modelled (unclear whether Glide enabled it by default) |
 | Fog | table indexed by depth (W), not radial distance | modelled (option) |
-| Textures | max 256x256, power of two; RGB565, ARGB1555, ARGB4444, 8-bit palette (P8 / AP88) | modelled: palettized textures stay 8-bit; others converted with an *assumed* dithered conversion |
+| Textures | max 256x256, power of two; RGB565, ARGB1555, ARGB4444, 8-bit palette (P8 / AP88) | modelled: power-of-two sizes, mipmaps reduced level by level, palettized textures stay 8-bit; others converted with an *assumed* dithered conversion |
 | Resolution | 800x600 was typical for a single card | modelled (option) |
 | Z-buffer | 16-bit | not modelled |
 | Anti-aliasing | none on a single card | modelled (offscreen target has no MSAA) |
@@ -142,6 +170,8 @@ Sources for the filter and texture facts are community threads and tool docs (Vo
 4. **Accuracy passes against the capture** (see Rendering accuracy): lighting scope, field of view, falloff, glow colour/strength, one-sided lighting.
 5. **Reported bugs fixed** (see Behaviour fixes): wall clip-through, walls vanishing near the theater, interiors unloading while a door is open. An earlier startup crash
    on touch devices (a `const` used before initialisation) was found and fixed during touch testing.
+6. **Lighting consistency:** facade lighting no longer changes as interiors stream; mirrored shapes lit correctly.
+7. **Modern default and review:** modern rendering became the default, a fullscreen button was added, and an independent code review led to the fixes above.
 
 ## Test method
 - A temporary local server (PowerShell, with a screenshot-save endpoint) and the development preview browser; removed afterwards, so the deliverable has no scaffolding.
