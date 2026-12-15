@@ -73,6 +73,16 @@ Switches are generated from one table in `main.js`, so menu and keys always agre
 - 16-bit dithered output copies only the screen area each blended object covers, not the whole frame.
 - Input: a mouse still works on a touchscreen laptop after touching; Enter no longer also presses the last clicked menu button.
 
+Second review round (13 read-only agents, each finding checked by hand):
+- Emissive colour is now added before the clamp, so fogged glowing surfaces (the company building trim) no longer wash out to white.
+- Modern mode fills the colour under fully transparent texels from the nearest visible ones, which removes dark rims on rails, windows and signs.
+  The Voodoo2 texture paths are untouched.
+- The theatre popcorn machine is solid (its texture name was on the collision skip list by mistake). `marker.png` decals remain non-solid.
+- A hairline gap in the outer ground (about 7 cm, near z = -54) no longer makes a standing player fall: ground just beside the feet at the same height is used.
+- A failed collision build is tried once, and never leaves a half-built set of colliders behind.
+- Enter does nothing while the menu is open. Touch controls also work in the black bars of the 4:3 view. The Fullscreen menu row is hidden where fullscreen is
+  disabled (for example in an iframe). The Render scale row shows the effective scale and reads 800×600 in Voodoo2 mode.
+
 ## Rebuilding the data files
 `build-pack.ps1` regenerates `web/data/*.js` from `extracted/` (PowerShell 5.1, nothing to install).
 `extracted/` is the unpacked content of `3dfxcity.exe`.
@@ -121,7 +131,11 @@ What was matched, and how it was verified (pixel sampling of capture vs. this vi
   not strict VRML97.
 - Only the first few directional lights in the world act outside their group (four directional slots per object). Letting all of them do so would
   brighten everything and need recalibrating.
-- Transparent objects are sorted per object only, so overlapping parts within one mesh (foliage) can draw in the wrong order.- The capture is lossy video, so its smoothing, blocking and crushed shadows are not "authentic" and are deliberately not imitated. Only properties of
+- Transparent objects are sorted per object only, so overlapping parts within one mesh (foliage) can draw in the wrong order.
+- Open questions from the second review, not fixed: other buildings' exteriors are hidden while you are inside one but their walls stay solid; an interior
+  held open by its door unloads if you enter a neighbouring zone within about 8 s; stairs or kerbs taller than about 0.35 m may block the player (the level
+  may have none); the bounding sphere can be a little small for rotated, non-uniformly scaled objects (only matters for the 16-bit blended pass).
+- The capture is lossy video, so its smoothing, blocking and crushed shadows are not "authentic" and are deliberately not imitated. Only properties of
   the game's own rendering (levels, fog, lighting, palettes, glow colour) were matched.
 - The capture and this viewer could not be compared pixel-for-pixel: the plaza pose was recovered from three lamp globes (position and size), which leaves
   field of view, eye height and distance partly interchangeable, so comparisons are per surface (lawn, pavement, wall, sky) rather than per pixel.

@@ -207,7 +207,7 @@ void main(){
   vec3 N = normalize(vN); if (!gl_FrontFacing) N = -N;
   vec3 lt = uVertexLit > 0.5 ? vLt / vLtW : min(lighting(vW, N), vec3(1.0));
   float lm = uLitMix * (1.0 - uUnlit);
-  vec3 col = clamp(base * mix(vec3(1.0), lt * uExposure, lm) + gSpec * lm, 0.0, 1.0) + uEmissive; // gSpec stays 0 in vertex-lit mode
+  vec3 col = clamp(base * mix(vec3(1.0), lt * uExposure, lm) + gSpec * lm + uEmissive, 0.0, 1.0); // clamp before fog, as the hardware did; gSpec stays 0 in vertex-lit mode
   // Voodoo fog is a function of depth (W) along the view axis, not of radial distance
   float dist = uDepthFog > 0.5 ? max(dot(vW - uCam, uFwd), 0.0) : length(vW - uCam);
   float f = clamp((uFogRange - dist) / uFogRange, 0.0, 1.0);
@@ -344,12 +344,33 @@ void main(){
     }
     return { width: src.width, height: src.height, data: d };
   }
+  // Colour under fully transparent texels is usually black. Bilinear filtering and mipmaps average it into the visible edge as a dark rim,
+  // so (true-colour path only) it is replaced by the colour of the nearest visible texels. Alpha is untouched.
+  function bleedAlpha(src) {
+    const w = src.width, h = src.height, d = new Uint8Array(src.data), known = new Uint8Array(w * h);
+    let todo = 0;
+    for (let i = 0; i < w * h; i++) { if (d[i * 4 + 3] > 0) known[i] = 1; else todo++; }
+    if (!todo || todo === w * h) return src;
+    for (let pass = 0; pass < 64 && todo > 0; pass++) {
+      const add = [];
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = y * w + x; if (known[i]) continue;
+        let r = 0, g = 0, b = 0, n = 0;
+        for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) {
+          if (j >= 0 && known[j]) { r += d[j * 4]; g += d[j * 4 + 1]; b += d[j * 4 + 2]; n++; }
+        }
+        if (n) add.push(i, (r / n) | 0, (g / n) | 0, (b / n) | 0);
+      }
+      for (let q = 0; q < add.length; q += 4) { const i = add[q]; d[i * 4] = add[q + 1]; d[i * 4 + 1] = add[q + 2]; d[i * 4 + 2] = add[q + 3]; known[i] = 1; todo--; }
+    }
+    return { width: w, height: h, data: d };
+  }
   function texVariant(tex) { // GL texture for the current palette / 16-bit options (built lazily)
     // Palettized textures were P8 / AP88 on the card: 8-bit indices into a 24-bit palette, not 16-bit texels, so they skip RGB565/ARGB4444.
     const k = opts.palette && tex.pal ? 1 : (opts.tex16 ? 2 : 0); // 0 = the original true-colour texture (the only one filtered anisotropically)
     let v = tex.vars[k];
     if (!v) {
-      if (k === 0) v = uploadTex([tex.c], tex.rs, tex.rt, true);
+      if (k === 0) v = uploadTex([tex.hasAlpha ? bleedAlpha(tex.c) : tex.c], tex.rs, tex.rt, true);
       else v = uploadTex(mipChain(tex.c).map(l => k === 1 ? palettize(l, tex.pal) : quant16(l, tex.hasAlpha, tex.partialAlpha)), tex.rs, tex.rt);
       tex.vars[k] = v;
     }
@@ -1064,9 +1085,10 @@ void main(){
   // ------------------------------------------------------------------ collision
   const col = { ready: false, T: null, N: null, owner: null, colliders: [], cells: new Map(), cs: 3, stamp: null, q: 0 };
   let colDirty = false;
-  const SKIP_TEX = /lampglow|lampspot|^leaf|foliage|droplets|marker|popcorn|lamp/;
+  const SKIP_TEX = /lampglow|lampspot|^leaf|foliage|droplets|marker|lamp/;
 
   function buildCollision() {
+    col.colliders = []; col.cells = new Map(); // a failed attempt must not leave half a build behind for the retry
     const chunks = []; let total = 0;
     const mat = new Float32Array(16); M4.ident(mat);
     const stackM = []; for (let i = 0; i < MAXD; i++) stackM.push(new Float32Array(16));
@@ -1251,7 +1273,7 @@ void main(){
   })();
   const v2on = () => AUTH.every(k => opts[k]);
   const scaleCap = () => (touchMode && !opts.scaleSet) ? Math.min(opts.dprCap, 1.5) : opts.dprCap; // touch devices start lower
-  const hasFull = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+  const hasFull = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen) && document.fullscreenEnabled !== false;
   const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
   // type 'sw' = on/off switch, 'val' = cycles through values, 'btn' = one-shot action
   const OPT_TABLE = [
@@ -1271,7 +1293,7 @@ void main(){
     { id: 'lit', type: 'sw', label: 'Lighting', desc: 'Off = full-bright', key: 'L', get: () => !!opts.lit, set() { opts.lit = opts.lit ? 0 : 1; }, msg: () => 'Lighting ' + (opts.lit ? 'ON' : 'OFF (full-bright)') },
     { id: 'fog', type: 'sw', label: 'Fog', key: 'G', msg: () => 'Fog ' + (opts.fog ? 'ON' : 'OFF') },
     { sec: 'Display' },
-    { id: 'quality', type: 'val', label: 'Render scale', desc: 'Lower it if the frame rate is poor', get: () => scaleCap() + '×',
+    { id: 'quality', type: 'val', label: 'Render scale', desc: 'Lower it if the frame rate is poor', get: () => opts.retro ? '800×600' : (+Math.min(window.devicePixelRatio || 1, scaleCap()).toFixed(2)) + '× (max ' + scaleCap() + '×)',
       set() { const c = scaleCap(); opts.dprCap = c >= 2 ? 1 : (c >= 1.5 ? 2 : 1.5); opts.scaleSet = true; resizeForce = true; }, msg: () => 'Render scale ' + opts.dprCap + '×' },
     { id: 'full', type: 'sw', label: 'Fullscreen', key: 'F', hidden: !hasFull, get: isFull,
       set() { const el = document.documentElement; if (!hasFull) return; if (isFull()) (document.exitFullscreen || document.webkitExitFullscreen).call(document); else el.requestFullscreen ? el.requestFullscreen() : el.webkitRequestFullscreen(); }, noToast: true },
@@ -1298,7 +1320,7 @@ void main(){
     if (KEYMAP[e.code] && !e.ctrlKey && !e.metaKey && !e.altKey) act[KEYMAP[e.code]]();
     else if (e.code === 'KeyM') toggleMenu();
     else if (e.code === 'Escape') closeMenu();
-    else if (e.code === 'Enter' && e.target.tagName !== 'BUTTON') pickTouch();
+    else if (e.code === 'Enter' && !menuOpen && e.target.tagName !== 'BUTTON') pickTouch();
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
@@ -1385,8 +1407,9 @@ void main(){
     joy.x = dx / JOY_R; joy.y = -dy / JOY_R;
     joy.run = mag > 0.93;
   }
-  canvas.addEventListener('pointerdown', (e) => {
+  document.addEventListener('pointerdown', (e) => { // on the document so the black bars around the 4:3 view respond too
     if (e.pointerType !== 'touch') return;
+    if (e.target !== canvas && e.target !== document.body && e.target !== document.documentElement) return; // buttons and the menu handle their own
     e.preventDefault(); enableTouchUI();
     if (menuOpen) { closeMenu(); return; } // first tap outside the menu just closes it
     try { canvas.setPointerCapture(e.pointerId); } catch (_) { }
@@ -1525,7 +1548,13 @@ void main(){
         if (g0 !== null && g0 > player.y && g0 - player.y <= avatar.step) player.y = g0;
         pushOutWalls(player);
       }
-      const g = groundAt(player.x, player.z, player.y + avatar.step);
+      let g = groundAt(player.x, player.z, player.y + avatar.step);
+      if (g === null && player.vy === 0) { // a hairline gap between two floor pieces: use ground just beside the feet, if it is at the same height
+        for (const [ox, oz] of [[0.12, 0], [-0.12, 0], [0, 0.12], [0, -0.12]]) {
+          const g2 = groundAt(player.x + ox, player.z + oz, player.y + avatar.step);
+          if (g2 !== null && Math.abs(g2 - player.y) < 0.3) { g = g2; break; }
+        }
+      }
       if (g !== null && player.y - g < 0.3 && player.vy <= 0) { player.y = g; player.vy = 0; }
       else { player.vy -= 14 * dt; player.y += player.vy * dt; if (g !== null && player.y <= g) { player.y = g; player.vy = 0; } }
       if (player.y < -40) gotoViewpoint(0);
@@ -1552,7 +1581,7 @@ void main(){
     resize();
     updateTimeSensors(world.time);
     runRoutes();
-    if (!col.ready && curFrame > 3) { try { buildCollision(); } catch (e) { console.error(e); col.ready = false; opts.collide = false; } }
+    if (!col.ready && !col.failed && curFrame > 3) { try { buildCollision(); } catch (e) { console.error(e); col.ready = false; col.failed = true; opts.collide = false; } } // one attempt only
     if (colDirty) colDirty = false;
     move(dt);
     render();
